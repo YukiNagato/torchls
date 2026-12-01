@@ -359,6 +359,7 @@ def solve(
                 eliminate,
                 vals.device,
                 preconditioner_groups=conjugate_gradient.preconditioner_groups,
+                dense=linear_solver == "schur_dense",
             )
             if is_schur
             else None

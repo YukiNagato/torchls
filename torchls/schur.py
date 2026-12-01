@@ -1,11 +1,13 @@
 """Block Schur elimination with a single independent eliminated parameter group.
 
-Only the reduced system may become dense. Cross blocks use cached CSR
-structure, and point/landmark blocks are factored independently. All code is
-Python/PyTorch; both public modeling interfaces use this implementation.
+Point/landmark blocks are factored independently. Cross blocks normally use
+cached CSR structure. The dense solver can also use a bounded rectangular
+matrix for well-connected problems on CUDA.
 """
 
 from __future__ import annotations
+
+from bisect import bisect_right
 
 import torch
 
@@ -14,8 +16,30 @@ from .sparse import BlockJacobian, JacobianGroup
 from .variables import VariableLayout
 
 
+def _dense_product_chunks(edges, layout, eliminated, pointers, *, max_products=2**25):
+    """Bound intermediate scalar products per SpGEMM call, down to one retained row."""
+    # A scalar W column has one entry for each tangent component of every
+    # incident retained variable. This is the row length in W.T.
+    degree = torch.zeros(eliminated.count, dtype=torch.int64)
+    for (_, ei), entry in zip(edges, layout, strict=True):
+        degree += torch.bincount(ei, minlength=eliminated.count) * entry.dim
+    row_work = []
+    for (ri, ei), entry in zip(edges, layout, strict=True):
+        work = torch.zeros(entry.count, dtype=torch.int64)
+        work.index_add_(0, ri, degree[ei] * eliminated.dim)
+        row_work.append(work.repeat_interleave(entry.dim))
+    cumulative = [0, *torch.cat(row_work).cumsum(0).tolist()]
+    start = 0
+    while start < len(pointers) - 1:
+        limit = min(start + 64, len(pointers) - 1)
+        end = bisect_right(cumulative, cumulative[start] + max_products, start + 1, limit + 1) - 1
+        end = max(start + 1, end)
+        yield start, end, pointers[start], pointers[end]
+        start = end
+
+
 class SchurPlan:
-    def __init__(self, problem, eliminate, device, *, preconditioner_groups=()):
+    def __init__(self, problem, eliminate, device, *, preconditioner_groups=(), dense=True):
         matches = [i for i, entry in enumerate(problem.layout) if entry.key == eliminate]
         if len(matches) != 1:
             raise ValueError("eliminate must identify one parameter group by name or Var type")
@@ -81,6 +105,7 @@ class SchurPlan:
                     records[plan.type_indices[slot]].append((group_index, slot, tuple(eslots), key))
 
         self.edges, self.cross_records = [], []
+        dense_edges = []
         row_counts, csr_columns, value_orders = [], [], []
         nnz_offset = 0
         for original, entry in zip(self.retained, self.layout, strict=True):
@@ -114,6 +139,8 @@ class SchurPlan:
             row_counts.append((degree * e).repeat_interleave(d))
             nnz_offset += order.numel()
             self.edges.append((ri.to(device), ei.to(device)))
+            if dense:
+                dense_edges.append((ri, ei))
             cursor = 0
             group_records = []
             for group_index, slot, eslots, key in contributions:
@@ -127,12 +154,18 @@ class SchurPlan:
         if nnz_offset > 2**31 - 1 or max(self.dim, self.e.count * self.e.dim) > 2**31 - 1:
             raise ValueError("Schur CSR dimensions exceed the supported 32-bit sparse index range")
         self.row_ptr = row_ptr_cpu.to(device=device, dtype=torch.int32)
-        # Bound cuSPARSE's symbolic SpGEMM workspace. A full W W.T can
-        # allocate many gigabytes even when the reduced dense matrix is tiny.
-        pointers = row_ptr_cpu.tolist()
-        self.dense_chunks = tuple(
-            (start, min(start + 64, self.dim), pointers[start], pointers[min(start + 64, self.dim)])
-            for start in range(0, self.dim, 64)
+        self.dense_chunks = (
+            tuple(_dense_product_chunks(dense_edges, self.layout, self.e, row_ptr_cpu.tolist()))
+            if dense else ()
+        )
+        cross_size = self.dim * self.e.count * self.e.dim
+        # A dense FP64 product is useful when SpGEMM needs extra subdivisions,
+        # provided W is at least 1/8 full and fits within a 1 GiB workspace.
+        self.use_dense_cross = (
+            self.row_ptr.is_cuda
+            and len(self.dense_chunks) > (self.dim + 63) // 64
+            and 0 < cross_size <= 2**27
+            and 8 * nnz_offset >= cross_size
         )
         self.columns = torch.cat(csr_columns).to(device=device, dtype=torch.int32)
         self.value_order = torch.cat(value_orders).to(device)
@@ -271,6 +304,15 @@ class DampedSchurSystem:
             block @ self.inverse_l[ei].transpose(-1, -2)
             for block, (_, ei) in zip(linear.cross, self.plan.edges, strict=True)
         )
+        if self.plan.use_dense_cross and linear.base_matrix is not None and c.dtype == torch.float64:
+            plan = self.plan
+            self.w = c.new_zeros((plan.dim, plan.e.count * plan.e.dim))
+            for entry, (ri, ei), block in zip(plan.layout, plan.edges, self.whitened, strict=True):
+                rows = self.w.narrow(0, entry.offset, entry.count * entry.dim)
+                block_view = rows.view(entry.count, entry.dim, plan.e.count, plan.e.dim)
+                block_view.transpose(1, 2)[ri, ei] = block
+            self.wt = self.w.T
+            return
         values = torch.cat([block.reshape(-1) for block in self.whitened])[self.plan.value_order]
         self.w = torch.sparse_csr_tensor(
             self.plan.row_ptr,
@@ -381,6 +423,10 @@ class DampedSchurSystem:
         matrix = self.linear.base_matrix
         if matrix is None:
             raise ValueError("Dense Schur matrix was not requested")
+        if self.w.layout == torch.strided:
+            matrix = torch.addmm(matrix, self.w, self.wt, alpha=-1)
+            matrix.diagonal().add_(self.damping)
+            return 0.5 * (matrix + matrix.T)
         matrix = matrix + self.damping * torch.eye(
             self.plan.dim, device=matrix.device, dtype=matrix.dtype
         )
