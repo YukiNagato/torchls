@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import threading
+from contextlib import ExitStack
 from typing import Any
 
 import torch
@@ -163,7 +164,12 @@ def _run(matvec, rhs, *, preconditioner, config):
     iteration()
     stream.synchronize()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
+    # Older PyTorch builds update shared RNG state created by an earlier
+    # inference graph in capture_begin/replay. Keep the operator itself in
+    # the caller's mode so that user matvecs can still use forward AD.
+    with ExitStack() as capture:
+        with torch.inference_mode():
+            capture.enter_context(torch.cuda.graph(graph, stream=stream))
         iteration()
 
     x.zero_()
@@ -181,8 +187,9 @@ def _run(matvec, rhs, *, preconditioner, config):
         )
         control[1] = 0
         control[2] = stop_at
-        for _ in range(min(config.graph_batch_iterations, stop_at - iterations)):
-            graph.replay()
+        with torch.inference_mode():
+            for _ in range(min(config.graph_batch_iterations, stop_at - iterations)):
+                graph.replay()
         iterations, status, _ = control.tolist()
         if status == 0 and iterations < stop_at:
             continue
